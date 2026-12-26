@@ -206,6 +206,7 @@ def companies():
         c = first if slug == "bean-forge" else env["res.company"].create(vals)
         if c == first:
             c.write(vals)
+        env.transaction.reset()  # a country installs its own modules: the models are new
         c.vat = vat
         K["co", slug] = ext(c, f"company-{slug}")
     env.flush_all()
@@ -214,12 +215,14 @@ def companies():
     env.user.write({"company_ids": [Command.set([K["co", s].id for s in U])]})
     # A company below another one: branches share the books of the parent.
     mk("res.company", name="Bean Forge Rotterdam", parent_id=K["co", "bean-forge"].id)
+    env.transaction.reset()
 
 
 @step
 def charts():
     for slug, chart in (("bean-forge", "nl"), ("unicorn-inc", "generic_coa"), ("provisional-bureau", "nl")):
         env["account.chart.template"].try_loading(chart, K["co", slug], install_demo=False)
+        env.transaction.reset()
         assert K["co", slug].chart_template, slug
 
 
