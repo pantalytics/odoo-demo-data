@@ -373,7 +373,7 @@ def difficult_products():
                   company_id=K["co", "bean-forge"].id)
     K["free"] = mk("product.product", _env=e, name="Free of charge", type="service", list_price=0)
     pl = mk("product.pricelist", _env=e, name="Roasters -12.5%", currency_id=K["cur", "GBP"].id)
-    mk("product.pricelist.item", pricelist_id=pl.id, compute_price="formula", base="list_price",
+    mk("product.pricelist.item", pricelist_id=pl.id, compute_price="discount" if SERIES >= 20 else "formula", base="list_price",
        price_discount=12.5, price_round=0.05, price_surcharge=-0.01, applied_on="3_global")
     K["pricelist"] = pl
 
@@ -531,10 +531,20 @@ def assets():
     find = lambda t: e["account.account"].search([("account_type", "=", t)], limit=1)  # noqa: E731
     j = e["account.journal"].search([("type", "=", "general"), ("company_id", "=", c.id)], limit=1)
     for i, (name, method) in enumerate((("CNC machine", "linear"), ("Van", "degressive"), ("Old press", "linear"))):
-        a = mk("account.asset", _env=e, name=name, original_value=48000.55 / (i + 1), salvage_value=1000, method=method,
-               method_number=5, method_period="12", acquisition_date=TODAY - relativedelta(years=i + 1), company_id=c.id,
-               account_asset_id=find("asset_fixed").id, account_depreciation_id=find("asset_fixed").id,
-               account_depreciation_expense_id=(find("expense_depreciation") or find("expense")).id, journal_id=j.id)
+        common = {"name": name, "original_value": 48000.55 / (i + 1), "acquisition_date": TODAY - relativedelta(years=i + 1),
+                  "company_id": c.id, "account_asset_id": find("asset_fixed").id}
+        how = {"method": method, "method_number": 5, "method_period": "12"}
+        books = [find("asset_fixed").id, (find("expense_depreciation") or find("expense")).id]
+        if SERIES < 20:
+            a = mk("account.asset", _env=e, **common, **how, salvage_value=1000, journal_id=j.id,
+                   account_depreciation_id=books[0], account_depreciation_expense_id=books[1])
+        else:  # how it is written off is a record of its own
+            model = mk("account.depreciation.model", _env=e, name=f"{name}, five years", **how, company_id=c.id, journal_id=j.id,
+                       ledger_depreciation_account_id=books[0], ledger_expense_account_id=books[1])
+            a = mk("account.asset", _env=e, **common, variant_ids=[Command.create({
+                "model_id": model.id, "salvage_value": 1000, "prorata_date": common["acquisition_date"], "journal_id": j.id,
+                "account_depreciation_id": books[0], "account_depreciation_expense_id": books[1]})])
+            a = a if hasattr(a, "validate") else a.variant_ids
         if i < 2:
             a.validate()
 
@@ -626,9 +636,13 @@ def manufacturing():
                 mo.action_confirm()
             if i == 2:
                 if top.tracking == "serial":
-                    mo.action_generate_serial()
+                    lot = mk("stock.lot", _env=co(slug), name=f"SN-{slug}-1", product_id=top.id, company_id=K["co", slug].id)
+                    if "lot_producing_ids" in mo._fields:
+                        mo.lot_producing_ids = [Command.set(lot.ids)]
+                    else:
+                        mo.lot_producing_id = lot
                 mo.qty_producing = 1
-                mo._set_qty_producing() if hasattr(mo, "_set_qty_producing") else None
+                mo._set_qty_producing()
                 mo.move_raw_ids.write({"picked": True})
                 mo.with_context(skip_consumption=True, skip_backorder=True).button_mark_done()
             if i == 3:
@@ -725,7 +739,7 @@ def documents():
                tag_ids=[Command.set([tags[i % 2].id])], partner_id=K["nasty"][0].id, owner_id=env.user.id)
         K["doc", i] = d
     mk(D, _env=e, name="A link", type="url", url="https://example.com/?a=1&b=2", folder_id=top.id)
-    mk(D, _env=e, name="Asked for, never came", type="binary", folder_id=top.id)
+    mk(D, _env=e, name="Asked for, never came", type="request" if SERIES >= 20 else "binary", folder_id=top.id)
     K["doc", 5].active = False
     K["doc", 0].access_via_link = "view"
 
@@ -799,11 +813,12 @@ def subscriptions():
 
 @step
 def rental():
-    need("sale.temporal.recurrence" if has("sale.temporal.recurrence") else "sale.order")
     e, c = co("bean-forge"), K["co", "bean-forge"]
-    if "rent_ok" not in env["product.template"]._fields:
+    fields_ = env["product.template"]._fields
+    rent = {"rent_ok": True} if "rent_ok" in fields_ else {"rent_periodicity": "days"} if "rent_periodicity" in fields_ else None
+    if not rent:
         raise Skip("no rental")
-    p = mk("product.product", _env=e, name="Demo roaster, for rent", type="consu", rent_ok=True, list_price=100, company_id=c.id)
+    p = mk("product.product", _env=e, name="Demo roaster, for rent", type="consu", **rent, list_price=100, company_id=c.id)
     start = datetime.now().replace(microsecond=0) - timedelta(days=2)
     o = mk("sale.order", _env=e.context and e(context=dict(e.context, in_rental_app=True)), partner_id=K["nasty"][1].id,
            company_id=c.id, is_rental_order=True, rental_start_date=start, rental_return_date=start + timedelta(days=5),
@@ -818,18 +833,23 @@ def planning():
     roles = [mk("planning.role", name=n, color=i) for i, n in enumerate(("Assembly", "Service é"))]
     day = datetime.now().replace(hour=8, minute=0, second=0, microsecond=0)
     for i, r in enumerate(U["bean-forge"]["employees"][:10]):
-        s = mk("planning.slot", _env=e, resource_id=K["emp", r["id"]].resource_id.id if i % 5 else False,
+        who = K["emp", r["id"]].resource_id if i % 5 else env["resource.resource"]
+        s = mk("planning.slot", _env=e, **({"resource_ids": [Command.set(who.ids)]} if SERIES >= 20 else {"resource_id": who.id}),
                role_id=roles[i % 2].id, start_datetime=day + timedelta(days=i), company_id=K["co", "bean-forge"].id,
                end_datetime=day + timedelta(days=i, hours=8), name=NASTY[i], allocated_percentage=100 if i % 3 else 50)
         if i % 2:
-            s.write({"state": "published"})
+            s.write({"state": "2_published" if SERIES >= 20 else "published"})
 
 
 @step
 def field_service():
     e, c = co("bean-forge"), K["co", "bean-forge"]
-    if "planning.slot" in env and "is_field_service" in env["planning.slot"]._fields:
-        raise Skip("Field Service is part of Planning in this Odoo")
+    if "planning.slot" in env and "worksheet_template_id" in env["planning.slot"]._fields:  # 20: a visit is a shift
+        for i, r in enumerate(U["bean-forge"]["customers"][:8]):
+            at = datetime.now().replace(microsecond=0) + timedelta(days=i)
+            mk("planning.slot", _env=e, name=f"Visit {r['name']}", partner_id=K["partner", r["id"]].id, company_id=c.id,
+               start_datetime=at, end_datetime=at + timedelta(hours=3))
+        return
     if "is_fsm" not in env["project.project"]._fields:
         raise Skip("no Field Service")
     proj = env["project.project"].search([("is_fsm", "=", True), ("company_id", "in", [c.id, False])], limit=1) or mk(
@@ -951,6 +971,7 @@ def own_fields():
 
 @step
 def own_records():
+    fresh()  # own_fields made a model
     if "x_machine" not in env:
         raise AssertionError("own_fields did not make the model")
     for i, p in enumerate(K["nasty"]):
