@@ -9,7 +9,7 @@ docker run --rm --name "oom-testdata-pack$n" --network oom-testdata -u 0 -w /src
       echo 'except ImportError: from odoo.modules.db import dump  # 20'
       echo
       echo 'f = open(\"/w/odoo-$n-enterprise-test.zip.part\", \"wb\")'
-      echo 'dump(\"test$n\", f, \"zip\")'
+      echo 'dump(\"test$n\", f)'
       echo 'f.close()'; } |
     python3 -m odoo shell --addons-path=/src/odoo/addons -d test$n --db_host=oom-testdata-db -r odoo -w odoo \
       --data-dir=/data --no-http --max-cron-threads=0 --log-level=error"
