@@ -619,9 +619,14 @@ def stock():
     assert e["stock.quant"].search([("product_id", "=", sold.id), ("quantity", "<", 0)]), "no negative stock"
     mk("stock.warehouse.orderpoint", _env=e, product_id=sold.id, product_min_qty=5, product_max_qty=50,
        warehouse_id=wh.id, location_id=wh.lot_stock_id.id)
-    scrap = mk("stock.scrap", _env=e, product_id=K["parts", "bean-forge"][0].id, scrap_qty=1.5, company_id=c.id,
-               location_id=wh.lot_stock_id.id)
-    scrap.action_validate()
+    broken = {"product_id": K["parts", "bean-forge"][0].id, "company_id": c.id, "location_id": wh.lot_stock_id.id}
+    if has("stock.scrap"):
+        mk("stock.scrap", _env=e, **broken, scrap_qty=1.5).action_validate()
+    else:  # 20: a move to the scrap location
+        mv = mk("stock.move", _env=e, **broken, product_uom_qty=1.5, is_scrap=True, location_dest_id=c.scrap_location_id.id)
+        mv._action_confirm()
+        mv.write({"quantity": 1.5, "picked": True})
+        mv._action_done()
 
 
 @step
@@ -643,6 +648,10 @@ def manufacturing():
                         mo.lot_producing_id = lot
                 mo.qty_producing = 1
                 mo._set_qty_producing()
+                for mv in mo.move_raw_ids.filtered(lambda m: m.product_id.tracking in ("lot", "serial")):
+                    lot = mk("stock.lot", _env=co(slug), name=f"SN-part-{mv.id}", product_id=mv.product_id.id,
+                             company_id=K["co", slug].id)
+                    mv.lot_ids = [Command.set(lot.ids)]
                 mo.move_raw_ids.write({"picked": True})
                 mo.with_context(skip_consumption=True, skip_backorder=True).button_mark_done()
             if i == 3:
