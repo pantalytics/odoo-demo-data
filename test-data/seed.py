@@ -16,7 +16,6 @@ from datetime import date, datetime, timedelta
 from dateutil.relativedelta import relativedelta
 
 from odoo import Command, fields, release
-from odoo.tools import mute_logger
 
 random.seed(20)
 SERIES = release.version_info[0]
@@ -33,21 +32,22 @@ class Skip(Exception):
 
 
 def step(fn):
-    """Run now, in a savepoint; a failure is kept and the other steps go on."""
-    name = fn.__name__
+    """Run now and commit; a failure is undone and kept, and the other steps go on."""
+    name, before = fn.__name__, dict(K)
     try:
-        with env.cr.savepoint():
-            fn()
-            env.flush_all()
+        fn()
+        env.flush_all()
         env.cr.commit()
         STEPS.append(name)
     except Skip as e:
         SKIPPED.append(f"{name}: {e}")
     except Exception as e:
-        env.invalidate_all()
         env.cr.rollback()
+        env.invalidate_all()
+        K.clear()
+        K.update(before)
         where = traceback.extract_tb(sys.exc_info()[2])
-        own = [t.lineno for t in where if t.name == name or t.filename.startswith("<")]
+        own = [t.lineno for t in where if t.name == name]
         FAILED.append(f"{name} (line {own[-1] if own else '?'}): {type(e).__name__}: {str(e)[:400]}")
     return fn
 
@@ -62,13 +62,25 @@ def need(*models):
             raise Skip(f"{m} is not in this Odoo")
 
 
-def mk(model, _env=None, **vals):
+def mk(_model, _env=None, **vals):
     """Create; a field this version does not have is left out and reported at the end."""
-    m = (_env or env)[model]
+    m = (_env or env)[_model]
     for k in [k for k in vals if k not in m._fields]:
-        DROPPED.add(f"{model}.{k}")
+        DROPPED.add(f"{_model}.{k}")
         del vals[k]
     return m.create(vals)
+
+
+def allow(name, model, group, domain=None):
+    """An access right, or with a domain a record rule: one model from 20 on."""
+    model_id = env["ir.model"]._get(model).id
+    if has("ir.access"):
+        kind = {"domain": domain, "kind": "restriction"} if domain else {}
+        return env["ir.access"].create({"name": name, "model_id": model_id, "group_id": group.id, "operation": "rwcd", **kind})
+    if domain:
+        return mk("ir.rule", name=name, model_id=model_id, domain_force=domain, groups=[Command.link(group.id)])
+    return mk("ir.model.access", name=name, model_id=model_id, group_id=group.id, perm_read=True, perm_write=True,
+              perm_create=True, perm_unlink=True)
 
 
 def ext(record, slug):
@@ -88,16 +100,35 @@ def country(code):
     return env["res.country"].search([("code", "=", code or "")], limit=1)
 
 
-def b64(data):
-    return base64.b64encode(data if isinstance(data, bytes) else data.encode())
+def image(data):
+    """A binary field's value: bytes in base64 up to 19, a value of its own from 20."""
+    if SERIES < 20:
+        return base64.b64encode(data)
+    from odoo.tools.binary import BinaryBytes
+
+    return BinaryBytes(data)
 
 
-PDF = (
-    b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
-    b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
-    b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]>>endobj\n"
-    b"trailer<</Root 1 0 R>>\n%%EOF\n"
-)
+def pdf(text="Contract"):
+    """A small PDF that a reader accepts: the table at its end is right."""
+    stream = f"BT /F1 24 Tf 72 720 Td ({text}) Tj ET".encode()
+    parts = [
+        b"<</Type/Catalog/Pages 2 0 R>>",
+        b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+        b"<</Length %d>>stream\n%s\nendstream" % (len(stream), stream),
+        b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+    ]
+    out, at = b"%PDF-1.4\n", []
+    for i, body in enumerate(parts, 1):
+        at.append(len(out))
+        out += b"%d 0 obj%s\nendobj\n" % (i, body)
+    table = b"".join(b"%010d 00000 n \n" % a for a in at)
+    return out + b"xref\n0 6\n0000000000 65535 f \n" + table + (
+        b"trailer<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % len(out))
+
+
+PDF = pdf()
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 )
@@ -161,7 +192,7 @@ def companies():
         if c == first:
             c.write(vals)
         c.vat = vat
-        c.logo = b64(PNG)
+        c.logo = image(PNG)
         K["co", slug] = ext(c, f"company-{slug}")
     env.user.write({"company_ids": [Command.set([K["co", s].id for s in U])]})
     # A company below another one: branches share the books of the parent.
@@ -193,8 +224,8 @@ def users_and_employees():
                           company_ids=[Command.set(c.ids)], **{groups: [Command.set([internal])]},
                           lang="nl_NL" if r["nationality"] == "NL" else "en_US")
                 K["user", r["id"]] = user
-            e = mk("hr.employee", name=r["name"], work_email=r["email"], department_id=d.id, job_id=j.id,
-                   job_title=r["role"], company_id=c.id, user_id=user.id, image_1920=b64(PNG))
+            e = mk("hr.employee", _env=co(slug), name=r["name"], work_email=r["email"], department_id=d.id, job_id=j.id,
+                   job_title=r["role"], company_id=c.id, user_id=user.id, image_1920=image(PNG))
             K["emp", r["id"]] = ext(e, r["id"])
         for r in u["employees"]:
             if r["manager"]:
@@ -215,8 +246,7 @@ def difficult_users():
     if "implied_ids" in own._fields:
         own.implied_ids = [Command.link(env.ref("base.group_user").id)]
     K["user", "teun-boon"].write({groups: [Command.link(own.id)]})
-    mk("ir.rule", name="Own rule: only own leads", model_id=env.ref("crm.model_crm_lead").id,
-       domain_force="[('user_id','in',[user.id, False])]", groups=[Command.link(own.id)])
+    allow("Own rule: only own leads", "crm.lead", own, "[('user_id','in',[user.id, False])]")
     env["res.users.apikeys"].with_user(env.user).sudo()._generate(
         "rpc", "old key", datetime.now() + timedelta(days=30)) if SERIES >= 18 else None
 
@@ -276,7 +306,7 @@ def products():
             vals = {"name": r["name"], "default_code": r["id"], "list_price": r["sale_price"],
                     "standard_price": r["cost_price"], "description_sale": r["description"], "categ_id": cat.id,
                     "company_id": K["co", slug].id, "uom_id": uoms.get(r["uom"], unit).id,
-                    "type": "consu" if goods else "service", "image_1920": b64(PNG), "invoice_policy": "order"}
+                    "type": "consu" if goods else "service", "image_1920": image(PNG), "invoice_policy": "order"}
             if goods:
                 vals |= {"is_storable": True, "tracking": "serial" if r["sale_price"] > 10000 else "none"}
             p = mk("product.product", _env=e, **vals)
@@ -595,7 +625,7 @@ def difficult_tasks():
     a, b = (mk("project.task", _env=e, name=n, project_id=proj.id) for n in ("First", "Then"))
     proj.allow_task_dependencies = True
     b.depend_on_ids = [Command.link(a.id)]
-    b.description = "<table><tr><td>cell</td></tr></table><img src='data:image/png;base64," + b64(PNG).decode() + "'/>"
+    b.description = "<table><tr><td>cell</td></tr></table><img src='data:image/png;base64," + base64.b64encode(PNG).decode() + "'/>"
     mk("mail.activity", res_model_id=env.ref("project.model_project_task").id, res_id=a.id, user_id=env.user.id,
        activity_type_id=env.ref("mail.mail_activity_data_todo").id, date_deadline=TODAY - timedelta(days=400))
     for i in range(250):
@@ -647,7 +677,7 @@ def documents():
     tags = [mk("documents.tag", name=n) for n in ("Contract", "2019 / old")]
     for i, (name, data) in enumerate((("contract.pdf", PDF), ("naam zonder extensie", b"plain text"), ("empty.txt", b""),
                                       ("big.bin", os.urandom(3_000_000)), (NASTY[5] + ".png", PNG), ("same-1.pdf", PDF))):
-        d = mk(D, _env=e, name=name, datas=b64(data), folder_id=(parent if i % 2 else top).id,
+        d = mk(D, _env=e, name=name, raw=data, folder_id=(parent if i % 2 else top).id,
                tag_ids=[Command.set([tags[i % 2].id])], partner_id=K["nasty"][0].id, owner_id=env.user.id)
         K["doc", i] = d
     mk(D, _env=e, name="A link", type="url", url="https://example.com/?a=1&b=2", folder_id=top.id)
@@ -662,14 +692,14 @@ def signatures():
     role = env["sign.item.role"].search([], limit=1)
     kind = env["sign.item.type"].search([("item_type", "=", "signature")], limit=1)
     text = env["sign.item.type"].search([("item_type", "=", "text")], limit=1)
-    att = mk("ir.attachment", name="Contract.pdf", datas=b64(PDF), mimetype="application/pdf")
-    item = lambda **k: [Command.create({"type_id": t.id, "responsible_id": role.id, "page": 1, "posX": 0.1, "posY": y,  # noqa: E731
-                                        "width": 0.2, "height": 0.05, "required": True, **k})
+    K["nasty"][0].email = "sign@example.com"
+    att = mk("ir.attachment", name="Contract.pdf", raw=PDF, mimetype="application/pdf")
+    item = lambda: [Command.create({"type_id": t.id, "responsible_id": role.id, "page": 1, "posX": 0.1, "posY": y,  # noqa: E731
+                                        "width": 0.2, "height": 0.05, "required": True})
                         for t, y in ((kind, 0.5), (text, 0.7))]
     if "sign.document" in env:
         t = mk("sign.template", name="Contract é")
-        mk("sign.document", template_id=t.id, attachment_id=att.id, sign_item_ids=item(template_id=t.id)
-           if "template_id" in env["sign.item"]._fields else item())
+        mk("sign.document", template_id=t.id, attachment_id=att.id, sign_item_ids=item())
     else:
         t = mk("sign.template", attachment_id=att.id, sign_item_ids=item())
     for i, state in enumerate(("sent", "signed", "canceled")):
@@ -677,8 +707,6 @@ def signatures():
             "template_id": t.id, "reference": f"Contract {i} {NASTY[0]}",
             "request_item_ids": [Command.create({"partner_id": K["nasty"][0].id if i else K["portal"].partner_id.id,
                                                  "role_id": role.id})]})
-        if "email" not in r.request_item_ids or not r.request_item_ids.partner_id.email:
-            r.request_item_ids.partner_id.email = "sign@example.com"
         if state == "canceled":
             r.cancel()
         K["sign", state] = r
@@ -701,7 +729,8 @@ def knowledge():
                     **({} if parent else {"internal_permission": "write"}))
     mk("knowledge.article", name="Private", body="<p>only me</p>", internal_permission="none",
        article_member_ids=[Command.create({"partner_id": env.user.partner_id.id, "permission": "write"})])
-    mk("knowledge.article", name="Read only", body="<p>all read</p>", internal_permission="read", is_locked=True)
+    mk("knowledge.article", name="Read only", body="<p>all read</p>", internal_permission="read", is_locked=True,
+       article_member_ids=[Command.create({"partner_id": env.user.partner_id.id, "permission": "write"})])
 
 
 @step
@@ -815,7 +844,7 @@ def approvals():
 @step
 def appointments():
     need("appointment.type")
-    t = mk("appointment.type", name="Roastery tour é", appointment_duration=1.5, staff_user_ids=[Command.set(env.user.ids)],
+    t = mk("appointment.type", name="Roastery tour é", appointment_duration=1.5, appointment_tz="Europe/Amsterdam", staff_user_ids=[Command.set(env.user.ids)],
            question_ids=[Command.create({"name": "Milk?", "question_type": "select",
                                          "answer_ids": [Command.create({"name": n}) for n in ("Yes", "No")]})])
     start = datetime.now().replace(microsecond=0) + timedelta(days=3)
@@ -830,11 +859,11 @@ def appointments():
 def marketing():
     need("marketing.campaign")
     c = mk("marketing.campaign", name="Win back é", model_id=env.ref("base.model_res_partner").id,
-           domain="[('ref','like','nasty')]")
+           **{"enroll_domain" if SERIES >= 20 else "domain": "[('ref','like','nasty')]"})
     mail = mk("mailing.mailing", subject="We miss you ${object.name}", body_arch="<p>Hi <t t-out='object.name'/></p>",
               body_html="<p>Hi <t t-out='object.name'/></p>", mailing_model_id=env.ref("base.model_res_partner").id,
               use_in_marketing_automation=True, mailing_type="mail")
-    mk("marketing.activity", name="First mail", campaign_id=c.id, activity_type="email", mass_mailing_id=mail.id,
+    mk("marketing.activity", name="First mail", campaign_id=c.id, activity_type="mail" if SERIES >= 20 else "email", mass_mailing_id=mail.id,
        trigger_type="begin", interval_number=1, interval_type="days")
     lst = mk("mailing.list", name="Newsletter é")
     for i in range(50):
@@ -870,8 +899,7 @@ def own_fields():
                             "field_id": [Command.create({"name": "x_name", "field_description": "Name", "ttype": "char"}),
                                          Command.create({"name": "x_partner_id", "field_description": "Owner",
                                                          "ttype": "many2one", "relation": "res.partner"})]})
-    mk("ir.model.access", name="machine", model_id=env["ir.model"]._get("x_machine").id, perm_read=True, perm_write=True,
-       perm_create=True, perm_unlink=True, group_id=env.ref("base.group_user").id)
+    allow("machine", "x_machine", env.ref("base.group_user"))
     if has("helpdesk.ticket"):  # own field to an Enterprise model, and one on it
         field("x_machine", "x_ticket_id", "Ticket", "many2one", relation="helpdesk.ticket")
         field("helpdesk.ticket", "x_machine_id", "Machine", "many2one", relation="x_machine")
@@ -932,10 +960,11 @@ def own_automations():
     mk("mail.template", name="Own mail é", model_id=env.ref("sale.model_sale_order").id, subject="Order {{ object.name }}",
        body_html="<p>Dear <t t-out='object.partner_id.name'/>, <t t-if='object.amount_total &gt; 100'>thanks</t></p>")
     mk("ir.filters", name="Own filter é", model_id="account.move", domain="[('state','=','posted')]",
-       context="{'group_by': ['partner_id', 'invoice_date:month']}", user_id=False)
+       context="{'group_by': ['partner_id', 'invoice_date:month']}", **({"user_id": False} if SERIES < 19 else {}))
     seq = mk("ir.sequence", name="Own number", code="own.number", prefix="B%(year)s-", padding=6, use_date_range=True)
     seq.next_by_id()
-    env["ir.config_parameter"].sudo().set_param("own.parameter", NASTY[7])
+    params = env["ir.config_parameter"].sudo()
+    (params.set_str if SERIES >= 20 else params.set_param)("own.parameter", NASTY[7])
 
 
 @step
