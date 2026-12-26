@@ -24,6 +24,8 @@ with open(os.environ["SEED_JSON"]) as f:
 TODAY = date.today()
 env = env(context=dict(env.context, tracking_disable=True, mail_notify_force_send=False))  # noqa: F821
 K = {}  # what a step leaves for the next ones
+BASE = {"languages", "currencies", "companies", "charts", "users_and_employees", "difficult_users", "partners",
+        "difficult_partners", "products"}
 FAILED, SKIPPED, DROPPED, STEPS = [], [], set(), []
 
 
@@ -48,7 +50,12 @@ def step(fn):
         K.update(before)
         where = traceback.extract_tb(sys.exc_info()[2])
         own = [t.lineno for t in where if t.name == name]
-        FAILED.append(f"{name} (line {own[-1] if own else '?'}): {type(e).__name__}: {str(e)[:400]}")
+        path = " > ".join(f"{t.filename.rsplit('/', 1)[-1]}:{t.lineno}" for t in where[-5:])
+        FAILED.append(f"{name} (line {own[-1] if own else '?'}): {type(e).__name__}: {str(e)[:300]} [{path}]")
+        if name in BASE:  # nothing after it can work
+            print("FAILED", FAILED[-1])
+            sys.stdout.flush()
+            os._exit(1)
     return fn
 
 
