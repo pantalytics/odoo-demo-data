@@ -339,10 +339,19 @@ def products():
                     "company_id": K["co", slug].id, "uom_id": uoms.get(r["uom"], unit).id,
                     "type": "consu" if goods else "service", "image_1920": image(PNG), "invoice_policy": "order"}
             if goods:
-                vals |= {"is_storable": True, "tracking": "serial" if r["sale_price"] > 10000 else "none"}
+                vals |= {"is_storable": True, "tracking": "serial" if r["sale_price"] > 10000 else ("none" if SERIES < 20 else False)}
             p = mk("product.product", _env=e, **vals)
             p.with_context(lang="nl_NL").name = f"{r['name']} (NL)"
             K["product", slug, r["id"]] = ext(p.product_tmpl_id, f"{slug}-{r['id']}").product_variant_id
+
+
+@step
+def warehouses():
+    need("stock.warehouse")
+    for slug, code in (("bean-forge", "UTR"), ("unicorn-inc", "SKY"), ("provisional-bureau", "AMS")):
+        c, e = K["co", slug], co(slug)
+        K["wh", slug] = e["stock.warehouse"].search([("company_id", "=", c.id)], limit=1) or mk(
+            "stock.warehouse", _env=e, name=f"Main {code}", code=code, company_id=c.id)
 
 
 @step
@@ -374,17 +383,22 @@ def boms():
     need("mrp.bom")
     for slug, u in U.items():
         e, parts = co(slug), {}
+
+        def product(ref):
+            """From the catalogue, or a part or a half-made one that only the bills name."""
+            p = K.get(("product", slug, ref)) or parts.get(ref)
+            if not p:
+                p = parts[ref] = mk("product.product", _env=e, name=ref.replace("-", " ").capitalize(), default_code=ref,
+                                    type="consu", is_storable=True, standard_price=12.34, company_id=K["co", slug].id)
+            return p
+
         for r in u.get("boms", []):
             lines = []
             for c in r["components"]:
-                ref = c["product_ref"]
-                p = K.get(("product", slug, ref)) or parts.get(ref)
-                if not p:
-                    p = parts[ref] = mk("product.product", _env=e, name=ref.replace("-", " ").capitalize(),
-                                        default_code=ref, type="consu", is_storable=True, standard_price=12.34,
-                                        company_id=K["co", slug].id)
+                p = product(c["product_ref"])
                 lines.append(Command.create({"product_id": p.id, "product_qty": c["qty"]}))
-            top = K["product", slug, r["product_ref"]]
+            top = product(r["product_ref"])
+            K["bom", slug, "top", r["id"]] = top
             K["bom", slug, r["id"]] = mk("mrp.bom", _env=e, product_tmpl_id=top.product_tmpl_id.id, product_qty=1,
                                          code=r["id"], bom_line_ids=lines, company_id=K["co", slug].id)
         K["parts", slug] = list(parts.values())
@@ -569,8 +583,7 @@ def purchases():
 @step
 def stock():
     e, c = co("bean-forge"), K["co", "bean-forge"]
-    wh = e["stock.warehouse"].search([("company_id", "=", c.id)], limit=1) or mk(
-        "stock.warehouse", _env=e, name="Utrecht", code="UTR", company_id=c.id)
+    wh = K["wh", "bean-forge"]
     second = mk("stock.warehouse", _env=e, name="Rotterdam", code="RDM", company_id=c.id)
     second.write({"reception_steps": "three_steps", "delivery_steps": "pick_pack_ship"})
     shelf = mk("stock.location", name="Shelf A/1 é", location_id=wh.lot_stock_id.id, usage="internal", company_id=c.id)
@@ -606,7 +619,7 @@ def manufacturing():
     need("mrp.production")
     for slug in ("bean-forge", "unicorn-inc"):
         for i, r in enumerate(U[slug]["boms"][:4]):
-            top = K["product", slug, r["product_ref"]]
+            top = K["bom", slug, "top", r["id"]]
             mo = mk("mrp.production", _env=co(slug), product_id=top.id, product_qty=1, bom_id=K["bom", slug, r["id"]].id,
                     company_id=K["co", slug].id)
             if i:
@@ -680,14 +693,14 @@ def helpdesk():
     stages = [mk("helpdesk.stage", name=n, sequence=i, fold=n == "Solved") for i, n in enumerate(("New", "Waiting", "Solved"))]
     team = mk("helpdesk.team", _env=e, name="Roaster support", company_id=c.id, use_sla=True, use_helpdesk_timesheet=True,
               stage_ids=[Command.set([s.id for s in stages])], member_ids=[Command.set(K["user", "teun-boon"].ids)])
-    kinds = [mk("helpdesk.ticket.type", name=n) for n in ("Broken", "Question " + NASTY[2])]
+    kinds = [mk("helpdesk.ticket.type", name=n) for n in ("Broken", "Question " + NASTY[2])] if has("helpdesk.ticket.type") else []
     tags = [mk("helpdesk.tag", name=n) for n in ("urgent", "warranty é")]
     mk("helpdesk.sla", _env=e, name="Answer in 8 hours", team_id=team.id, time=8, stage_id=stages[1].id, priority="0")
     customers = U["bean-forge"]["customers"]
     for i in range(40):
         t = mk("helpdesk.ticket", _env=e, name=f"Ticket {i} {NASTY[i % 13]}", team_id=team.id,
-               partner_id=K["partner", customers[i % 20]["id"]].id if i % 8 else False, ticket_type_id=kinds[i % 2].id,
-               tag_ids=[Command.set([tags[i % 2].id])], stage_id=stages[i % 3].id, priority=str(i % 4),
+               partner_id=K["partner", customers[i % 20]["id"]].id if i % 8 else False,                tag_ids=[Command.set([tags[i % 2].id])], stage_id=stages[i % 3].id, **({"ticket_type_id": kinds[i % 2].id} if kinds else {}),
+               priority=str(i % 4),
                description="<p>It does not roast</p>", user_id=K["user", "teun-boon"].id if i % 2 else False)
         if i % 10 == 0:
             t.message_post(body="See the picture", attachments=[("foto.png", PNG)])
@@ -745,7 +758,7 @@ def signatures():
     r = K["sign", "signed"]
     env.flush_all()
     env.cr.execute("UPDATE sign_request_item SET state='completed', signing_date=now() WHERE sign_request_id=%s", [r.id])
-    env.cr.execute("UPDATE sign_request SET state='signed', completion_date=now() WHERE id=%s", [r.id])
+    env.cr.execute("UPDATE sign_request SET state='signed' WHERE id=%s", [r.id])
     env.invalidate_all()
 
 
@@ -852,7 +865,7 @@ def plm():
     r = U["bean-forge"]["boms"][0]
     kind = env["mrp.eco.type"].search([], limit=1) or mk("mrp.eco.type", name="Change")
     eco = mk("mrp.eco", _env=e, name="Better burner", type_id=kind.id, type="bom", company_id=c.id,
-             product_tmpl_id=K["product", "bean-forge", r["product_ref"]].product_tmpl_id.id,
+             product_tmpl_id=K["bom", "bean-forge", "top", r["id"]].product_tmpl_id.id,
              bom_id=K["bom", "bean-forge", r["id"]].id)
     eco.action_new_revision()
 
