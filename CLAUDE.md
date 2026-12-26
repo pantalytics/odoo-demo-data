@@ -8,6 +8,8 @@ This repo is a **multi-universe** source-of-truth for fictional companies used t
 - One folder per universe under [universes/](universes/). Add a new folder to add a new fictional company.
 - Shared, universe-agnostic tooling lives in [scripts/](scripts/). Scripts take a `--universe <slug>` flag.
 
+- [test-data/](test-data/) turns the universes into a deliberately **difficult** Odoo 18, 19 or 20 database, to test with. Test is not demo.
+
 ## What this repo is NOT
 
 - Not a Python package. No `__manifest__.py`, no `depends`.
