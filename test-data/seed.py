@@ -6,6 +6,7 @@ run fail: this data exists to be hard, so nothing is skipped quietly.
 """
 
 import base64
+import io
 import json
 import os
 import random
@@ -135,9 +136,17 @@ def pdf(text="Contract"):
 
 
 PDF = pdf()
-PNG = base64.b64decode(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
-)
+
+
+def picture():
+    from PIL import Image
+
+    out = io.BytesIO()
+    Image.linear_gradient("L").resize((640, 400)).convert("RGB").save(out, "PNG")
+    return out.getvalue()
+
+
+PNG = picture()
 NASTY = [
     "Ünïcödé & Söhne GmbH",
     "O'Brien \"The Bean\" \\ Ltd",
@@ -198,8 +207,10 @@ def companies():
         if c == first:
             c.write(vals)
         c.vat = vat
-        c.logo = image(PNG)
         K["co", slug] = ext(c, f"company-{slug}")
+    env.flush_all()
+    for slug in U:
+        K["co", slug].logo = image(PNG)
     env.user.write({"company_ids": [Command.set([K["co", s].id for s in U])]})
     # A company below another one: branches share the books of the parent.
     mk("res.company", name="Bean Forge Rotterdam", parent_id=K["co", "bean-forge"].id)
