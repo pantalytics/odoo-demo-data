@@ -103,6 +103,14 @@ def co(slug):
     return env(context=dict(env.context, allowed_company_ids=c.ids))
 
 
+def fresh():
+    """After Odoo installed a module by itself: records of the old models are of no use."""
+    env.transaction.reset()
+    for k, v in K.items():
+        if hasattr(v, "_ids"):
+            K[k] = env[v._name].browse(v._ids)
+
+
 def country(code):
     return env["res.country"].search([("code", "=", code or "")], limit=1)
 
@@ -192,37 +200,40 @@ def currencies():
 
 @step
 def companies():
-    nl, us = country("NL"), country("US")
     eur = env["res.currency"].with_context(active_test=False).search([("name", "=", "EUR")])
     eur.active = True
-    first = env.ref("base.main_company")
     for slug, name, land, cur, vat in (
-        ("bean-forge", "Bean Forge BV", nl, eur, "NL123456782B90"),
-        ("unicorn-inc", "Unicorn Inc.", us, K["cur", "USD"], False),
-        ("provisional-bureau", "The Provisional Bureau B.V.", nl, eur, False),
+        ("bean-forge", "Bean Forge BV", "NL", "EUR", "NL123456782B90"),
+        ("unicorn-inc", "Unicorn Inc.", "US", "USD", False),
+        ("provisional-bureau", "The Provisional Bureau B.V.", "NL", "EUR", False),
     ):
-        vals = {"name": name, "country_id": land.id, "currency_id": cur.id, "street": "Teststraat 1",
+        vals = {"name": name, "country_id": country(land).id, "street": "Teststraat 1",
                 "zip": "3511 AA", "city": "Utrecht", "email": f"info@{slug}.example.com"}
-        c = first if slug == "bean-forge" else env["res.company"].create(vals)
-        if c == first:
+        vals["currency_id"] = env["res.currency"].with_context(active_test=False).search([("name", "=", cur)]).id
+        c = env.ref("base.main_company") if slug == "bean-forge" else env["res.company"].create(vals)
+        if slug == "bean-forge":
             c.write(vals)
-        env.transaction.reset()  # a country installs its own modules: the models are new
+        env.cr.commit()
+        K["co", slug] = c
+        fresh()  # a country installs its own modules
+        c = K["co", slug]
         c.vat = vat
-        K["co", slug] = ext(c, f"company-{slug}")
-    env.flush_all()
+        ext(c, f"company-{slug}")
+        env.flush_all()
     for slug in U:
         K["co", slug].logo = image(PNG)
     env.user.write({"company_ids": [Command.set([K["co", s].id for s in U])]})
     # A company below another one: branches share the books of the parent.
     mk("res.company", name="Bean Forge Rotterdam", parent_id=K["co", "bean-forge"].id)
-    env.transaction.reset()
+    env.cr.commit()
+    fresh()
 
 
 @step
 def charts():
     for slug, chart in (("bean-forge", "nl"), ("unicorn-inc", "generic_coa"), ("provisional-bureau", "nl")):
         env["account.chart.template"].try_loading(chart, K["co", slug], install_demo=False)
-        env.transaction.reset()
+        fresh()
         assert K["co", slug].chart_template, slug
 
 
