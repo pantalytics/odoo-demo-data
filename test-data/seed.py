@@ -75,8 +75,7 @@ def allow(name, model, group, domain=None):
     """An access right, or with a domain a record rule: one model from 20 on."""
     model_id = env["ir.model"]._get(model).id
     if has("ir.access"):
-        kind = {"domain": domain, "kind": "restriction"} if domain else {}
-        return env["ir.access"].create({"name": name, "model_id": model_id, "group_id": group.id, "operation": "rwcd", **kind})
+        return mk("ir.access", name=name, model_id=model_id, group_id=group.id, operation="crud", domain=domain)
     if domain:
         return mk("ir.rule", name=name, model_id=model_id, domain_force=domain, groups=[Command.link(group.id)])
     return mk("ir.model.access", name=name, model_id=model_id, group_id=group.id, perm_read=True, perm_write=True,
