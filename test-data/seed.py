@@ -1,7 +1,7 @@
 """Fill an Odoo test database: the three demo companies, plus deliberately difficult data.
 
 Runs inside `odoo shell` (Odoo 18, 19 and 20, Enterprise or Community) and expects the
-universes as JSON at $SEED_JSON (see build.sh). A step that fails is printed and makes the
+universes as JSON at $SEED_JSON (see README.md). A step that fails is printed and makes the
 run fail: this data exists to be hard, so nothing is skipped quietly.
 """
 
